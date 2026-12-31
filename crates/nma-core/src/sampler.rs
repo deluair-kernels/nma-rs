@@ -230,3 +230,67 @@ pub fn sample(m: &impl Density, initial: &[f64], c: Config) -> Result<Chain> {
     result.acceptance /= c.draws as f64;
     Ok(result)
 }
+
+/// Classical split R-hat and initial monotone paired-autocorrelation ESS per coordinate.
+pub fn diagnostics(chains: &[Chain]) -> Result<Vec<(f64, f64)>> {
+    let first = chains.first().ok_or("no chains")?;
+    let n = first.draws.len() / 2;
+    if chains.len() < 2 || n < 3 {
+        return Err("need two chains of at least six draws");
+    }
+    let dim = first.draws[0].len();
+    if chains.iter().any(|c| {
+        c.draws.len() != first.draws.len()
+            || c.draws
+                .iter()
+                .any(|d| d.len() != dim || d.iter().any(|x| !x.is_finite()))
+    }) {
+        return Err("incompatible draws");
+    }
+    let m = 2 * chains.len();
+    let mut out = Vec::with_capacity(dim);
+    for j in 0..dim {
+        let halves: Vec<_> = chains
+            .iter()
+            .flat_map(|c| [&c.draws[..n], &c.draws[c.draws.len() - n..]])
+            .collect();
+        let means: Vec<_> = halves
+            .iter()
+            .map(|h| h.iter().map(|d| d[j]).sum::<f64>() / n as f64)
+            .collect();
+        let center = means.iter().sum::<f64>() / m as f64;
+        let between = means.iter().map(|x| (x - center).powi(2)).sum::<f64>() / (m - 1) as f64;
+        let residuals: Vec<Vec<_>> = halves
+            .iter()
+            .zip(means)
+            .map(|(h, mu)| h.iter().map(|d| d[j] - mu).collect())
+            .collect();
+        let within = residuals.iter().map(|v| dot(v, v)).sum::<f64>() / (m * (n - 1)) as f64;
+        let variance = within * ((n - 1) as f64 / n as f64) + between;
+        if within == 0. || !variance.is_finite() {
+            return Err("degenerate chains");
+        }
+        let rho = |lag: usize| {
+            if lag == 0 {
+                return 1.;
+            }
+            let cov = residuals
+                .iter()
+                .map(|v| dot(&v[..n - lag], &v[lag..]))
+                .sum::<f64>()
+                / (m * n) as f64;
+            1. - (within - cov) / variance
+        };
+        let mut previous = f64::INFINITY;
+        let mut tau = -1.;
+        for lag in (0..n - 1).step_by(2) {
+            previous = previous.min(rho(lag) + rho(lag + 1));
+            if previous <= 0. {
+                break;
+            }
+            tau += 2. * previous;
+        }
+        out.push(((variance / within).sqrt(), (m * n) as f64 / tau.max(1.)));
+    }
+    Ok(out)
+}

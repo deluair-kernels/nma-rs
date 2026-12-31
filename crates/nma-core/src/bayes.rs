@@ -111,6 +111,51 @@ pub fn logit_kernel(y: u32, n: u32, eta: f64) -> (f64, f64) {
     let z = binomial(y as f64, n as f64, Dual(eta, 1.));
     (z.0, z.1)
 }
+/// Binomial arms with fixed baseline logits and a common varying log odds ratio.
+pub struct LogitProfile(Vec<(f64, f64, f64, f64, f64)>);
+impl LogitProfile {
+    pub fn new(arms: &[(u32, u32, f64)]) -> Result<Self> {
+        if arms.is_empty()
+            || arms
+                .iter()
+                .any(|&(y, n, x)| y > n || n == 0 || !x.is_finite())
+        {
+            return Err("invalid logit profile");
+        }
+        Ok(Self(
+            arms.iter()
+                .map(|&(y, n, x)| (y as f64, n as f64, x, x.exp(), (-x).exp()))
+                .collect(),
+        ))
+    }
+    pub fn sweep(&self, shifts: &[f64], output: &mut [(f64, f64)]) -> Result<()> {
+        if shifts.len() != output.len() || shifts.iter().any(|v| !v.is_finite()) {
+            return Err("invalid logit grid");
+        }
+        for (&shift, out) in shifts.iter().zip(output) {
+            let (pos, neg) = (shift.exp(), (-shift).exp());
+            let (mut ll, mut grad) = (0., 0.);
+            for &(y, n, x, up, down) in &self.0 {
+                let eta = x + shift;
+                let (mut z, a, b) = if eta > 0. {
+                    (down * neg, y - n, n)
+                } else {
+                    (up * pos, y, -n)
+                };
+                if !z.is_finite() || x.abs() > 700. || shift.abs() > 700. {
+                    z = (-eta.abs()).exp();
+                }
+                ll += a.mul_add(eta, -n * z.ln_1p());
+                grad += b.mul_add(z / (1. + z), a);
+            }
+            if !ll.is_finite() || !grad.is_finite() {
+                return Err("logit profile overflow");
+            }
+            *out = (ll, grad);
+        }
+        Ok(())
+    }
+}
 impl Outcome {
     fn valid(self) -> bool {
         match self {
@@ -138,38 +183,34 @@ impl Outcome {
                 duration,
             } => {
                 let z = x + Dual(duration.ln(), 0.);
-                z.log_event().scale(events as f64) - z.exp().scale((n - events) as f64)
+                let successes = z.log_event().scale(events as f64);
+                if n == events {
+                    successes
+                } else {
+                    successes - z.exp().scale((n - events) as f64)
+                }
             }
         }
     }
-    // Integrate natural means. For binary outcomes integrate the two tails separately.
-    fn means(self, x: Dual) -> (Dual, Dual) {
-        let zero = Dual(0., 0.);
+    // Log probabilities (both tails) or log rate for aggregate observations.
+    fn log_means(self, x: Dual) -> (Dual, Dual) {
         match self {
-            Self::Binomial { .. } => ((-(-x).softplus()).exp(), (-x.softplus()).exp()),
-            Self::Normal { .. } => (x, zero),
-            Self::Poisson { .. } => (x.exp(), zero),
+            Self::Binomial { .. } => (-(-x).softplus(), -x.softplus()),
             Self::Cloglog { duration, .. } => {
                 let z = x + Dual(duration.ln(), 0.);
-                (z.log_event().exp(), (-z.exp()).exp())
+                (z.log_event(), -z.exp())
             }
+            Self::Poisson { .. } => (x, Dual(0., 0.)),
+            Self::Normal { .. } => unreachable!(),
         }
     }
-    fn integrated(self, a: Dual, b: Dual) -> Dual {
-        match self {
-            Self::Binomial { events, n } | Self::Cloglog { events, n, .. } => {
-                let term = |z: Dual, k: u32| {
-                    if k == 0 {
-                        Dual(0., 0.)
-                    } else {
-                        z.ln().scale(k as f64)
-                    }
-                };
-                term(a, events) + term(b, n - events)
-            }
-            Self::Normal { .. } => self.ll(a),
-            Self::Poisson { events, exposure } => a.ln().scale(events as f64) - a.scale(exposure),
-        }
+}
+fn log_add(a: f64, b: f64) -> f64 {
+    let m = a.max(b);
+    if m.is_infinite() {
+        m
+    } else {
+        m + (-(a - b).abs()).exp().ln_1p()
     }
 }
 pub fn basis(t: f64, powers: &[f64]) -> Result<Vec<f64>> {
@@ -223,6 +264,7 @@ impl Model {
         }
         let mut groups = BTreeMap::<usize, BTreeSet<usize>>::new();
         let mut baselines = BTreeMap::new();
+        let mut intervals = BTreeMap::<_, BTreeSet<_>>::new();
         let mut ids = BTreeSet::new();
         let p = rows[0].points.first().map_or(0, Vec::len);
         if spec.modifiers.iter().any(|&i| i >= p)
@@ -241,6 +283,10 @@ impl Model {
                 return Err("invalid likelihood row");
             }
             groups.entry(r.study).or_default().insert(r.treatment);
+            intervals
+                .entry((r.study, r.interval))
+                .or_default()
+                .insert(r.treatment);
             ids.insert(r.treatment);
             let idx = baselines.len();
             baselines.entry((r.study, r.interval)).or_insert(idx);
@@ -252,7 +298,7 @@ impl Model {
         let mut reachable = BTreeSet::from([0]);
         loop {
             let before = reachable.len();
-            for group in groups.values() {
+            for group in intervals.values() {
                 if !group.is_disjoint(&reachable) {
                     reachable.extend(group);
                 }
@@ -350,6 +396,9 @@ impl Model {
         if x.len() != self.dim() || covariates.len() != self.p {
             return Err("wrong prediction dimension");
         }
+        if x.iter().chain(covariates).any(|v| !v.is_finite()) {
+            return Err("nonfinite prediction input");
+        }
         let mut b = basis(time, &self.spec.powers)?;
         b.extend(self.spec.modifiers.iter().map(|&i| covariates[i]));
         let mut d = vec![0.];
@@ -359,6 +408,9 @@ impl Model {
                 .take(self.k - 1)
                 .map(|r| dot(r, &b)),
         );
+        if d.iter().any(|z| !z.is_finite()) {
+            return Err("prediction overflow");
+        }
         Ok(d)
     }
 }
@@ -390,26 +442,53 @@ impl Density for Model {
                     pull(v, g, z.1)
                 }
                 z
-            } else {
+            } else if matches!(r.out, Outcome::Normal { .. }) {
                 let scale = 1. / r.points.len() as f64;
-                let (mut a, mut b) = (0., 0.);
+                let mean = eta + r.points.iter().map(|v| linear(v, x) * scale).sum::<f64>();
+                let z = r.out.ll(Dual(mean, 1.));
                 for v in &r.points {
-                    let (u, w) = r.out.means(Dual(eta + linear(v, x), 0.));
-                    a += u.0;
-                    b += w.0
+                    pull(v, g, z.1 * scale);
                 }
-                a *= scale;
-                b *= scale;
-                let da = r.out.integrated(Dual(a, 1.), Dual(b, 0.));
-                let db = r.out.integrated(Dual(a, 0.), Dual(b, 1.));
+                z
+            } else {
+                let (mut a, mut b) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                let means = |v: &Terms| r.out.log_means(Dual(eta + linear(v, x), 1.));
+                for v in &r.points {
+                    let (u, w) = means(v);
+                    a = log_add(a, u.0);
+                    b = log_add(b, w.0);
+                }
+                let ln_n = (r.points.len() as f64).ln();
+                let (value, da, db) = match r.out {
+                    Outcome::Poisson { .. } => {
+                        let z = r.out.ll(Dual(a - ln_n, 1.));
+                        (z.0, z.1, 0.)
+                    }
+                    Outcome::Binomial { events, n } | Outcome::Cloglog { events, n, .. } => {
+                        let term = |k: u32, z: f64| if k == 0 { 0. } else { k as f64 * (z - ln_n) };
+                        (
+                            term(events, a) + term(n - events, b),
+                            events as f64,
+                            (n - events) as f64,
+                        )
+                    }
+                    Outcome::Normal { .. } => unreachable!(),
+                };
+                let contribution = |d: f64, z: Dual, sum: f64| {
+                    if d == 0. || z.0 == f64::NEG_INFINITY {
+                        0.
+                    } else {
+                        d * (z.0 - sum).exp() * z.1
+                    }
+                };
                 let mut slope = 0.;
                 for v in &r.points {
-                    let (u, w) = r.out.means(Dual(eta + linear(v, x), 1.));
-                    let h = scale * (da.1 * u.1 + db.1 * w.1);
+                    let (u, w) = means(v);
+                    let h = contribution(da, u, a) + contribution(db, w, b);
                     pull(v, g, h);
                     slope += h
                 }
-                Dual(da.0, slope)
+                Dual(value, slope)
             };
             lp += dl.0;
             pull(&r.base, g, dl.1);
@@ -443,8 +522,14 @@ pub fn rank(draws: &[Vec<f64>], higher: bool) -> Result<Ranking> {
                 .count();
             let len = d.iter().filter(|&&x| x == v).count();
             for z in &mut probabilities[i][start..start + len] {
-                *z += 1. / (len * draws.len()) as f64
+                *z += 1. / len as f64
             }
+        }
+    }
+    for row in &mut probabilities {
+        let total = row.iter().sum::<f64>();
+        for p in row {
+            *p /= total;
         }
     }
     let sucra = probabilities

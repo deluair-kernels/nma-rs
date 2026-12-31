@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/deluair/nma-rs"
+
+[dependencies]
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }

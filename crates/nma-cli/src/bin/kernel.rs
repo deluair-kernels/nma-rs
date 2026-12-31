@@ -1,58 +1,67 @@
-use nma_core::{bayes::logit_kernel, network::Pairwise};
-use std::{hint::black_box, time::Instant};
+use nma_core::{bayes::LogitProfile, network::Pairwise, population::LogisticPopulation};
+use std::{
+    hint::black_box,
+    io::{Read, Write},
+    time::Instant,
+};
+
 fn main() {
-    let csv = std::io::read_to_string(std::io::stdin()).unwrap();
-    let mut arms = vec![];
-    let mut contrasts = vec![];
-    for line in csv.lines().skip(1) {
-        let v: Vec<u32> = line
-            .split(',')
-            .skip(1)
-            .map(|f| f.parse().unwrap())
-            .collect();
-        let (a, b, c, d) = (
-            v[0] as f64,
-            (v[1] - v[0]) as f64,
-            v[2] as f64,
-            (v[3] - v[2]) as f64,
-        );
-        let base = (c / d).ln();
-        arms.push((v[0], v[1], base));
-        contrasts.push(((a / b).ln() - base, 1. / a + 1. / b + 1. / c + 1. / d));
-    }
-    let pw = Pairwise::new(contrasts).unwrap();
-    let grid: Vec<_> = (0..16384).map(|i| i as f64 / 16384.).collect();
-    let mut out = vec![(0., 0.); 16384];
-    for profile in [false, true] {
-        for run in 0..12 {
-            let input = black_box(&arms);
-            let model = black_box(&pw);
-            let start = Instant::now();
-            if profile {
-                model.sweep(&grid, &mut out).unwrap();
-            } else {
-                for (i, z) in out.iter_mut().enumerate() {
-                    let theta = (i as f64 - 8192.) / 4096.;
-                    let (mut ll, mut grad) = (0., 0.);
-                    for &(y, n, base) in input {
-                        let (a, b) = logit_kernel(y, n, base + theta);
-                        ll += a;
-                        grad += b
-                    }
-                    *z = (ll, grad)
-                }
+    let mut args = std::env::args().skip(1);
+    let name = args.next().unwrap();
+    let mut size = || args.next().unwrap().parse::<usize>().unwrap();
+    let (n, grid, threads) = (size(), size(), size());
+    let mut bytes = vec![];
+    std::io::stdin().read_to_end(&mut bytes).unwrap();
+    let data: Vec<_> = bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| f64::from_ne_bytes(*b))
+        .collect();
+    let (xs, data) = data.split_at(grid);
+    let mut profile = None;
+    let mut pw = None;
+    let mut pop = None;
+    match name.as_str() {
+        "logit" => {
+            let mut arms = vec![];
+            for i in 0..n {
+                arms.push((data[i] as u32, data[i + n] as u32, data[i + 2 * n]));
             }
-            black_box(&out);
-            let elapsed = start.elapsed().as_secs_f64();
-            if run >= 3 {
-                let (mut a, mut b, mut ca, mut cb) = (0., 0., 0i64, 0i64);
-                for &(x, y) in &out {
-                    a += x;
-                    b += y;
-                    ca += (x * 1e6).round_ties_even() as i64;
-                    cb += (y * 1e6).round_ties_even() as i64
-                }
-                println!("{elapsed:.10} {a:.17} {b:.17} {ca} {cb}")
+            profile = Some(LogitProfile::new(&arms).unwrap());
+        }
+        "sensitivity" => {
+            pw = Some(Pairwise::new((0..n).map(|i| (data[i], data[i + n])).collect()).unwrap())
+        }
+        "standardize" => pop = Some(LogisticPopulation::new(data.to_vec()).unwrap()),
+        _ => panic!("unknown kernel"),
+    }
+    let mut out = vec![(0., 0.); grid];
+    let block = grid.div_ceil(threads);
+    for run in 0..12 {
+        let (pw, pop, profile) = black_box((&pw, &pop, &profile));
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for (chunk, buf) in xs.chunks(block).zip(out.chunks_mut(block)) {
+                scope.spawn(move || {
+                    if let Some(pw) = pw {
+                        pw.sweep(chunk, buf).unwrap();
+                    } else if let Some(pop) = pop {
+                        pop.sweep(chunk, buf).unwrap();
+                    } else {
+                        profile.as_ref().unwrap().sweep(chunk, buf).unwrap();
+                    }
+                });
+            }
+        });
+        black_box(&out);
+        let elapsed = start.elapsed().as_secs_f64();
+        if run >= 3 {
+            let mut buf = std::io::stdout().lock();
+            buf.write_all(&elapsed.to_ne_bytes()).unwrap();
+            for &(a, b) in &out {
+                buf.write_all(&a.to_ne_bytes()).unwrap();
+                buf.write_all(&b.to_ne_bytes()).unwrap();
             }
         }
     }

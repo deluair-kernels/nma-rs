@@ -21,7 +21,7 @@ pub struct Q {
 }
 impl Q {
     pub fn i2(self) -> f64 {
-        if self.statistic == 0. {
+        if self.df == 0 || self.statistic == 0. {
             0.
         } else {
             (1. - self.df as f64 / self.statistic).max(0.)
@@ -59,6 +59,7 @@ struct Model {
     q: f64,
     trace: f64,
     nll: f64,
+    score: f64,
 }
 fn solve(studies: &[Study], n: usize, t: f64) -> Result<Model> {
     let p = n - 1;
@@ -72,10 +73,10 @@ fn solve(studies: &[Study], n: usize, t: f64) -> Result<Model> {
         logdet += sum.ln();
         for (k, a) in s.iter().enumerate() {
             logdet -= w(a).ln();
-            trace += w(a) * (1. - w(a) / sum);
             for b in &s[..k] {
                 let (i, j) = (a.treatment, b.treatment);
                 let v = w(a) / sum * w(b);
+                trace += 2. * v;
                 l[i * n + i] += v;
                 l[j * n + j] += v;
                 l[i * n + j] -= v;
@@ -99,32 +100,33 @@ fn solve(studies: &[Study], n: usize, t: f64) -> Result<Model> {
         cov[(i + 1) * n + 1..(i + 2) * n].copy_from_slice(row)
     }
     let mut q = 0.;
+    let mut norm = 0.;
+    let mut center = vec![0.; n];
     for s in studies {
         let w = |a: &Arm| 1. / (a.variance + t * 0.5);
         let sum = s.iter().map(w).sum::<f64>();
-        let residual = |a: &Arm| a.mean - d[a.treatment];
-        let m = s.iter().map(|a| w(a) * residual(a)).sum::<f64>() / sum;
+        let residual = |a: &Arm| (a.mean - s[0].mean) - (d[a.treatment] - d[s[0].treatment]);
+        let m = s.iter().map(|a| w(a) / sum * residual(a)).sum::<f64>();
+        // Diagonal of P Cov P via two weighted means instead of a cubic loop.
         for a in s {
-            q += w(a) * (residual(a) - m).powi(2);
-            if t == 0. {
-                let mut v = 0.;
-                for b in s {
-                    for c in s {
-                        let h = |b: &Arm| {
-                            if b.treatment == a.treatment {
-                                1. - w(b) / sum
-                            } else {
-                                -w(b) / sum
-                            }
-                        };
-                        v += h(b) * h(c) * cov[b.treatment * n + c.treatment];
-                    }
-                }
-                trace -= w(a).powi(2) * v;
-            }
+            center[a.treatment] = s
+                .iter()
+                .map(|b| cov[a.treatment * n + b.treatment] * (w(b) / sum))
+                .sum();
+        }
+        let grand = s
+            .iter()
+            .map(|a| center[a.treatment] * (w(a) / sum))
+            .sum::<f64>();
+        for a in s {
+            let i = a.treatment;
+            let r = residual(a) - m;
+            q += w(a) * r * r;
+            norm += (w(a) * r).powi(2);
+            trace -= w(a) * ((cov[i * n + i] - 2. * center[i] + grand) * w(a));
         }
     }
-    if !q.is_finite() || !ld.is_finite() {
+    if !(logdet + ld + q).is_finite() || !trace.is_finite() || !norm.is_finite() {
         return Err("GLS overflow");
     }
     Ok(Model {
@@ -133,6 +135,7 @@ fn solve(studies: &[Study], n: usize, t: f64) -> Result<Model> {
         q,
         trace: trace * 0.5,
         nll: logdet + ld + q,
+        score: (trace - norm) * 0.5,
     })
 }
 fn compact(mut studies: Vec<Study>) -> (Vec<Study>, Vec<usize>) {
@@ -169,7 +172,7 @@ pub fn fit(studies: &[Study], method: Method) -> Result<Fit> {
     let fixed = solve(studies, n, 0.)?;
     let df = df.checked_sub(n - 1).ok_or("disconnected network")?;
     let total = Q {
-        statistic: fixed.q,
+        statistic: if df == 0 { 0. } else { fixed.q },
         df,
     };
     let mut within = Q {
@@ -189,27 +192,31 @@ pub fn fit(studies: &[Study], method: Method) -> Result<Fit> {
         }
         t = ((fixed.q - df as f64) / fixed.trace).max(0.);
         if method == Method::Reml {
-            let f = |v| solve(studies, n, v).map(|m| m.nll);
+            // Derivative of -2 log L_R. Compare the interior solution to the boundary.
             let mut hi = (df as f64 / fixed.trace).max(t);
-            for _ in 0..100 {
-                if f(hi)? > f(hi * 0.5)? {
-                    break;
-                }
+            while solve(studies, n, hi)?.score < 0. {
                 hi *= 2.;
+                if !hi.is_finite() {
+                    return Err("REML bracket overflow");
+                }
             }
             let mut lo = 0.;
-            for _ in 0..90 {
-                let h = (hi - lo) / 3.;
-                if f(lo + h)? < f(hi - h)? {
-                    hi -= h
+            for _ in 0..64 {
+                let mid = lo + (hi - lo) * 0.5;
+                if mid == lo || mid == hi {
+                    break;
+                }
+                if solve(studies, n, mid)?.score < 0. {
+                    lo = mid;
                 } else {
-                    lo += h
+                    hi = mid;
                 }
             }
-            t = (hi + lo) * 0.5;
-            if f(t)? >= fixed.nll - 1e-12 {
-                t = 0.
-            }
+            t = if solve(studies, n, hi)?.nll < fixed.nll {
+                hi
+            } else {
+                0.
+            };
         }
     }
     let m = if t == 0. {
@@ -224,7 +231,11 @@ pub fn fit(studies: &[Study], method: Method) -> Result<Fit> {
         total,
         within,
         inconsistency: Q {
-            statistic: (total.statistic - within.statistic).max(0.),
+            statistic: if df == within.df {
+                0.
+            } else {
+                (total.statistic - within.statistic).max(0.)
+            },
             df: df - within.df,
         },
     })
