@@ -1,0 +1,12 @@
+[package]
+name = "nma-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/deluair/nma-rs"
+default-run = "nma"
+[[bin]]
+name = "nma"
+path = "src/main.rs"
+[dependencies]
+nma-core = { path = "../nma-core" }
